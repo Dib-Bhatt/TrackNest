@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Woven nest ring around a waveform. Everything sits inside the 66 dp adaptive-icon safe zone (21..87). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group android:pivotX="54" android:pivotY="54" android:rotation="0">
+        <path
+            android:pathData="M26,54 a28,16 0 1,0 56,0 a28,16 0 1,0 -56,0"
+            android:strokeColor="#F2EEFF"
+            android:strokeAlpha="0.95"
+            android:strokeWidth="3"
+            android:strokeLineCap="round" />
+    </group>
+    <group android:pivotX="54" android:pivotY="54" android:rotation="60">
+        <path
+            android:pathData="M26,54 a28,16 0 1,0 56,0 a28,16 0 1,0 -56,0"
+            android:strokeColor="#D9CFFF"
+            android:strokeAlpha="0.8"
+            android:strokeWidth="3"
+            android:strokeLineCap="round" />
+    </group>
+    <group android:pivotX="54" android:pivotY="54" android:rotation="120">
+        <path
+            android:pathData="M26,54 a28,16 0 1,0 56,0 a28,16 0 1,0 -56,0"
+            android:strokeColor="#BFB0FF"
+            android:strokeAlpha="0.65"
+            android:strokeWidth="3"
+            android:strokeLineCap="round" />
+    </group>
+    <path
+        android:pathData="M40,49 L40,59 M47,43 L47,65 M54,38 L54,70 M61,45 L61,63 M68,50 L68,58"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4.4"
+        android:strokeLineCap="round" />
+</vector>
