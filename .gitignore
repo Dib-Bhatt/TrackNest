@@ -9,3 +9,5 @@ captures/
 keystore/
 *.log
 .kotlin/
+web/node_modules/
+web/dist/
