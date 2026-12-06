@@ -1,22 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { engine, peaks as computePeaks, renderMix } from '../audio/engine';
-import { newTrack, uid, type Clip, type Note, type Project, type Track } from '../model';
+import { KIND_LABEL, newTrack, normalizeProject, recordsAudio, uid, type Clip, type Note, type Project, type Track, type TrackKind } from '../model';
 import { download, getBlob, putBlob, saveProject } from '../storage';
-import { KEYMAP, Piano, Slider, Toggle } from './controls';
-import { FxPanel, Mixer, SynthPanel, type TrackEdit } from './Panels';
+import { KEYMAP, Piano, Toggle } from './controls';
+import { FxPanel, InputPanel, Mixer, SynthPanel, Tuner, type TrackEdit } from './Panels';
 import { Timeline } from './Timeline';
 
-type Tab = 'mixer' | 'sound' | 'fx' | 'keys';
+type Tab = 'mixer' | 'sound' | 'fx' | 'keys' | 'input';
 const fmt = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
 
 export function Studio({ initial, onBack }: { initial: Project; onBack: () => void }) {
-  const [p, setP] = useState(initial);
+  const [p, setP] = useState(() => normalizeProject(initial));
+  const [tuner, setTuner] = useState(false);
   const undo = useRef<string[]>([]), redo = useRef<string[]>([]), lastKey = useRef<string | undefined>();
   const [selTrack, setSelTrack] = useState<string | null>(initial.tracks[0]?.id ?? null);
   const [selClip, setSelClip] = useState<string | null>(null);
   const [cursor, setCursor] = useState(0);
   const [px, setPx] = useState(60);
-  const [tab, setTab] = useState<Tab>('keys');
+  const [tab, setTab] = useState<Tab>(initial.tracks[0]?.kind === 'synth' ? 'keys' : 'fx');
   const [playing, setPlaying] = useState(false);
   const [recording, setRecording] = useState(false);
   const [metro, setMetro] = useState(false);
@@ -27,7 +28,7 @@ export function Studio({ initial, onBack }: { initial: Project; onBack: () => vo
   const [busy, setBusy] = useState<string | null>(null);
   const [peaks, setPeaks] = useState(new Map<string, Float32Array>());
   const [durations, setDurations] = useState(new Map<string, number>());
-  const rec = useRef<{ from: number; trackId: string; media?: MediaRecorder; stream?: MediaStream; chunks: Blob[]; notes: Note[]; open: Map<number, Note> } | null>(null);
+  const rec = useRef<{ from: number; trackId: string; media?: MediaRecorder; chunks: Blob[]; notes: Note[]; open: Map<number, Note> } | null>(null);
   const pRef = useRef(p); pRef.current = p;
   const say = useCallback((m: string) => { setMsg(m); window.setTimeout(() => setMsg((x) => (x === m ? null : x)), 4000); }, []);
 
@@ -68,10 +69,26 @@ export function Studio({ initial, onBack }: { initial: Project; onBack: () => vo
         if (b) try { addBuffer(c.blobId, await engine.decode(b)); } catch { say('One recording could not be decoded.'); }
       }
     })();
-    return () => { engine.stop(); };
+    return () => { engine.stop(); engine.closeMic(); };
   }, [initial, addBuffer, say]);
 
   const track = p.tracks.find((t) => t.id === selTrack) ?? null;
+  const tunerRef = useRef(false); tunerRef.current = tuner;
+
+  // ---- live input: monitor the selected voice/guitar/bass track through its FX ----
+  const monitorId = p.monitor && track && recordsAudio(track) ? track.id : null;
+  useEffect(() => {
+    if (!monitorId) { engine.monitor(null); if (!rec.current && !tunerRef.current) engine.closeMic(); return; }
+    engine.openMic(pRef.current.inputGainDb, pRef.current.noiseReduction)
+      .then(() => engine.monitor(monitorId))
+      .catch(() => { say('Microphone access was blocked, so monitoring is off.'); commit({ ...pRef.current, monitor: false }); });
+  }, [monitorId, say, commit]);
+  useEffect(() => { engine.setInput(p.inputGainDb, p.noiseReduction); }, [p.inputGainDb, p.noiseReduction]);
+  const openTuner = async () => {
+    try { await engine.openMic(p.inputGainDb, p.noiseReduction); setTuner(true); }
+    catch { say('Microphone access was blocked. Allow it in the browser’s address bar to use the tuner.'); }
+  };
+  const closeTuner = () => { setTuner(false); if (!monitorId && !rec.current) engine.closeMic(); };
 
   // ---- transport ----
   const stopAll = useCallback(async () => {
@@ -86,7 +103,7 @@ export function Studio({ initial, onBack }: { initial: Project; onBack: () => vo
         const done = new Promise<void>((res) => r.media!.addEventListener('stop', () => res(), { once: true }));
         r.media.stop();
         await done;
-        r.stream?.getTracks().forEach((x) => x.stop());
+        if (!pRef.current.monitor && !tunerRef.current) engine.closeMic();
         const blob = new Blob(r.chunks, { type: r.media.mimeType });
         try {
           const buf = await engine.decode(blob);
@@ -125,13 +142,13 @@ export function Studio({ initial, onBack }: { initial: Project; onBack: () => vo
     const t = pRef.current.tracks.find((x) => x.id === selTrack);
     if (!t) return say('Add or select a track first.');
     await engine.init();
-    const lead = countIn ? (60 / p.bpm) * 4 : 0;
+    const lead = countIn ? (60 / p.bpm) * p.beatsPerBar : 0;
     const r: NonNullable<typeof rec.current> = { from: cursor, trackId: t.id, chunks: [], notes: [], open: new Map() };
-    if (t.kind === 'audio') {
-      try {
-        r.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
-      } catch { return say('Microphone access was blocked. Allow it in the browser’s address bar and try again.'); }
-      r.media = new MediaRecorder(r.stream);
+    if (recordsAudio(t)) {
+      let stream: MediaStream;
+      try { stream = await engine.openMic(p.inputGainDb, p.noiseReduction); }
+      catch { return say('Microphone access was blocked. Allow it in the browser’s address bar and try again.'); }
+      r.media = new MediaRecorder(stream);
       r.media.ondataavailable = (e) => e.data.size && r.chunks.push(e.data);
     }
     rec.current = r;
@@ -207,11 +224,35 @@ export function Studio({ initial, onBack }: { initial: Project; onBack: () => vo
   const noteOffRef = useRef(noteOff); noteOffRef.current = noteOff;
 
   // ---- editing ----
-  const addTrack = (kind: Track['kind']) => {
+  const addTrack = (kind: TrackKind) => {
     const t = newTrack(kind, p.tracks.length);
     commit({ ...p, tracks: [...p.tracks, t] });
     setSelTrack(t.id); setSelClip(null);
-    setTab(kind === 'synth' ? 'sound' : 'fx');
+    setTab(kind === 'synth' ? 'keys' : 'fx');
+  };
+  const duplicateTrack = (t: Track) => {
+    const d: Track = { ...t, id: uid(), name: `${t.name} copy`.slice(0, 32), clips: [], color: p.tracks.length % 8 };
+    commit({ ...p, tracks: p.tracks.flatMap((x) => (x.id === t.id ? [x, d] : [x])) });
+    setSelTrack(d.id);
+  };
+  const clearTrack = (t: Track) => {
+    if (t.clips.length && confirm(`Remove all clips from “${t.name}”? Undo brings them back.`)) commit({ ...p, tracks: p.tracks.map((x) => (x.id === t.id ? { ...x, clips: [] } : x)) });
+  };
+  const updateClip = (trackId: string, clip: Clip) =>
+    commit({ ...p, tracks: p.tracks.map((t) => (t.id === trackId ? { ...t, clips: t.clips.map((c) => (c.id === clip.id ? clip : c)) } : t)) });
+  const toggleFade = (which: 'fadeIn' | 'fadeOut') => {
+    const hit = findClip();
+    if (!hit || hit.c.kind !== 'audio') return say('Select an audio clip to fade.');
+    updateClip(hit.t.id, { ...hit.c, [which]: !hit.c[which] });
+  };
+  const repeatClip = (times?: number) => {
+    const hit = findClip();
+    if (!hit) return say('Select a clip first.');
+    const n = times ?? Math.round(Number(window.prompt('How many copies after this clip?', '3')));
+    if (!(n >= 1 && n <= 64)) return;
+    const copies = Array.from({ length: n }, (_, i) => ({ ...hit.c, id: uid(), start: hit.c.start + hit.c.length * (i + 1) }));
+    commit({ ...p, tracks: p.tracks.map((t) => (t.id === hit.t.id ? { ...t, clips: [...t.clips, ...copies] } : t)) });
+    setSelClip(copies[copies.length - 1].id);
   };
   const findClip = () => {
     for (const t of p.tracks) { const c = t.clips.find((x) => x.id === selClip); if (c) return { t, c }; }
@@ -254,7 +295,7 @@ export function Studio({ initial, onBack }: { initial: Project; onBack: () => vo
       await putBlob(blobId, f);
       addBuffer(blobId, buf);
       let cur = pRef.current;
-      let t = cur.tracks.find((x) => x.id === selTrack && x.kind === 'audio');
+      let t = cur.tracks.find((x) => x.id === selTrack && recordsAudio(x));
       if (!t) { t = { ...newTrack('audio', cur.tracks.length), name: f.name.replace(/\.[^.]+$/, '').slice(0, 32) }; cur = { ...cur, tracks: [...cur.tracks, t] }; }
       const clip: Clip = { id: uid(), kind: 'audio', blobId, start: cursor, offset: 0, length: buf.duration };
       const tid = t.id;
@@ -305,9 +346,16 @@ export function Studio({ initial, onBack }: { initial: Project; onBack: () => vo
         <label className="bpm">BPM <input type="number" min={40} max={240} value={p.bpm} onChange={(e) => commit({ ...p, bpm: Math.min(240, Math.max(40, +e.target.value || 100)) }, 'bpm')} /></label>
         <Toggle label="Metronome" on={metro} onChange={(v) => { setMetro(v); engine.metronome = v; }} />
         <Toggle label="Count-in" on={countIn} onChange={setCountIn} />
+        <label className="bpm" title="Beats per bar">Beats <input type="number" min={1} max={12} value={p.beatsPerBar} onChange={(e) => commit({ ...p, beatsPerBar: Math.min(12, Math.max(1, Math.round(+e.target.value) || 4)) }, 'bpb')} /></label>
+        <label className="zoom" title="Click volume">Click <input type="range" min={0} max={1} step={0.05} value={p.clickVolume} onChange={(e) => commit({ ...p, clickVolume: +e.target.value }, 'clickvol')} /></label>
+        <button className="btn ghost" onClick={openTuner}>Tuner</button>
         <div className="grow" />
         <button className="btn ghost" onClick={splitClip} disabled={!selClip}>Split</button>
         <button className="btn ghost" onClick={quantize} disabled={!selClip}>Quantize</button>
+        <button className="btn ghost" onClick={() => toggleFade('fadeIn')} disabled={!selClip}>Fade in</button>
+        <button className="btn ghost" onClick={() => toggleFade('fadeOut')} disabled={!selClip}>Fade out</button>
+        <button className="btn ghost" onClick={() => repeatClip(1)} disabled={!selClip}>Duplicate</button>
+        <button className="btn ghost" onClick={() => repeatClip()} disabled={!selClip}>Repeat ×N</button>
         <button className="btn ghost" onClick={deleteClip} disabled={!selClip}>Delete clip</button>
         <label className="zoom">Zoom <input type="range" min={10} max={300} value={px} onChange={(e) => setPx(+e.target.value)} /></label>
       </div>
@@ -318,24 +366,27 @@ export function Studio({ initial, onBack }: { initial: Project; onBack: () => vo
         onSelectTrack={(id) => setSelTrack(id)} onMoveClip={moveClip}
         onSeek={(t) => { if (!engine.playing) setCursor(t); }}
         onEdit={editTrack}
+        onTrimClip={updateClip} onDuplicateTrack={duplicateTrack} onClearTrack={clearTrack}
         onDeleteTrack={(t) => { if (confirm(`Delete track “${t.name}” and its clips?`)) { commit({ ...p, tracks: p.tracks.filter((x) => x.id !== t.id) }); if (selTrack === t.id) setSelTrack(null); } }} />
 
       <div className="add-row">
-        <button className="btn" onClick={() => addTrack('synth')}>+ Synth track</button>
-        <button className="btn" onClick={() => addTrack('audio')}>+ Audio track</button>
+        {(['voice', 'guitar', 'bass', 'synth'] as TrackKind[]).map((k) => (
+          <button key={k} className="btn" onClick={() => addTrack(k)}>+ {KIND_LABEL[k]}</button>
+        ))}
         <span className="dim">Tip: tap a clip to select it, then drag to move. Empty space never grabs a clip.</span>
       </div>
 
       <section className="panel">
         <nav className="tabs">
-          {(['keys', 'sound', 'fx', 'mixer'] as Tab[]).map((x) => (
+          {(['fx', 'input', 'keys', 'sound', 'mixer'] as Tab[]).map((x) => (
             <button key={x} className={tab === x ? 'on' : ''} onClick={() => setTab(x)}>
-              {{ keys: 'Keyboard', sound: 'Synth', fx: 'FX', mixer: 'Mixer' }[x]}
+              {{ keys: 'Keyboard', sound: 'Synth', fx: 'Effects', mixer: 'Mixer', input: 'Input' }[x]}
             </button>
           ))}
           <span className="dim">{track ? `Selected: ${track.name}` : 'No track selected'}</span>
         </nav>
         {tab === 'mixer' && <Mixer tracks={p.tracks} onEdit={editTrack} />}
+        {tab === 'input' && <InputPanel p={p} track={track} onChange={(patch, key) => commit({ ...pRef.current, ...patch }, key)} onTuner={openTuner} />}
         {tab === 'fx' && (track ? <FxPanel t={track} onEdit={editTrack} say={say} /> : <p className="dim pad">Select a track to edit its FX.</p>)}
         {tab === 'sound' && (track?.kind === 'synth' ? <SynthPanel t={track} onEdit={editTrack} say={say} /> : <p className="dim pad">Select or add a synth track to shape its sound.</p>)}
         {tab === 'keys' && (
@@ -349,12 +400,11 @@ export function Studio({ initial, onBack }: { initial: Project; onBack: () => vo
             </div>
             <Piano base={12 * (octave + 1)} active={held} onDown={noteOn} onUp={noteOff} />
             <p className="dim hint">Computer keys: A W S E D F T G Y H U J K = one octave, Z / X change octave, Space plays, Ctrl+Z undoes.</p>
-            <Slider label="Recording latency fix" value={p.latencyMs} min={0} max={400} step={1} def={0} unit="ms"
-              onChange={(v) => commit({ ...p, latencyMs: v }, 'lat')} />
           </div>
         )}
       </section>
 
+      {tuner && <Tuner onClose={closeTuner} />}
       {(msg || busy) && <div className="toast" role="status">{busy ?? msg}</div>}
     </div>
   );

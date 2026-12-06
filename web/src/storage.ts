@@ -1,6 +1,6 @@
 import { clampTo, FX_SCHEMA, SYNTH_SCHEMA, type FxParams, type SynthPatch } from './audio/params';
 import type { FxPreset, SynthPreset } from './audio/presets';
-import type { Project } from './model';
+import { normalizeProject, type Project } from './model';
 
 // Everything stays in this browser: projects and recordings in IndexedDB, presets in localStorage.
 let dbp: Promise<IDBDatabase> | null = null;
@@ -29,6 +29,52 @@ export const getBlob = (id: string) => tx<Blob | undefined>('blobs', 'readonly',
 export async function deleteProject(p: Project) {
   for (const t of p.tracks) for (const c of t.clips) if (c.kind === 'audio') await tx('blobs', 'readwrite', (s) => s.delete(c.blobId));
   await tx('projects', 'readwrite', (s) => s.delete(p.id));
+}
+
+// ---- backup / restore: every project plus its recordings in one file ----
+const toDataUrl = (b: Blob) => new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result as string); r.onerror = () => rej(r.error); r.readAsDataURL(b); });
+
+export async function backupAll(): Promise<Blob> {
+  const projects = await listProjects();
+  const blobs: Record<string, string> = {};
+  for (const p of projects) for (const t of p.tracks) for (const c of t.clips) {
+    if (c.kind !== 'audio' || blobs[c.blobId]) continue;
+    const b = await getBlob(c.blobId);
+    if (b) blobs[c.blobId] = await toDataUrl(b);
+  }
+  return new Blob([JSON.stringify({ app: 'TrackNest', kind: 'backup', version: 1, projects, blobs })], { type: 'application/json' });
+}
+
+/** Restores a backup file; projects with the same id are replaced. Returns how many projects were restored. */
+export async function restoreAll(text: string): Promise<number> {
+  const data = JSON.parse(text) as { app?: unknown; kind?: unknown; projects?: unknown; blobs?: unknown };
+  if (data.app !== 'TrackNest' || data.kind !== 'backup' || !Array.isArray(data.projects)) throw new Error('Not a TrackNest backup file.');
+  const blobs = (data.blobs && typeof data.blobs === 'object' ? data.blobs : {}) as Record<string, unknown>;
+  for (const [id, url] of Object.entries(blobs)) {
+    if (typeof url !== 'string' || !/^data:(audio|video|application)\/[\w.+-]+;base64,/.test(url)) continue; // recordings only
+    await putBlob(id, await (await fetch(url)).blob());
+  }
+  let n = 0;
+  for (const raw of data.projects) {
+    if (!raw || typeof raw !== 'object' || typeof (raw as Project).id !== 'string' || typeof (raw as Project).name !== 'string') continue;
+    const p = normalizeProject(raw as Project);
+    await saveProject({ ...p, name: p.name.slice(0, 60), createdAt: Number(p.createdAt) || Date.now(), updatedAt: Number(p.updatedAt) || Date.now() });
+    n++;
+  }
+  return n;
+}
+
+// ---- favourite tones ----
+const FAV_KEY = 'tn.fxFavs';
+export function favTones(): Set<string> {
+  try { const a = JSON.parse(localStorage.getItem(FAV_KEY) ?? '[]'); return new Set(Array.isArray(a) ? a.filter((x) => typeof x === 'string') : []); }
+  catch { return new Set(); }
+}
+export function toggleFavTone(name: string): Set<string> {
+  const s = favTones();
+  if (s.has(name)) s.delete(name); else s.add(name);
+  localStorage.setItem(FAV_KEY, JSON.stringify([...s]));
+  return s;
 }
 
 // ---- user presets ----

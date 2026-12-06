@@ -4,6 +4,9 @@ import { panMatrix } from './engine';
 import { clampTo, FX_SCHEMA, panLabel, SYNTH_SCHEMA, type SynthPatch } from './params';
 import { FX_PRESETS, SYNTH_PRESETS } from './presets';
 import { envValueAt } from './synth';
+import { detectPitch, noteFor } from './tuner';
+import { fxTail } from './fx';
+import { DEFAULT_FX, fxPreset } from './presets';
 import { encodeWav } from './wav';
 
 describe('wav', () => {
@@ -94,5 +97,41 @@ describe('pan label', () => {
     expect(panLabel(-0.3)).toBe('L 30');
     expect(panLabel(0.4)).toBe('R 40');
     expect(panLabel(0.004)).toBe('C');
+  });
+});
+
+describe('tone library (ported from Android)', () => {
+  it('ships every Android category with unique names', () => {
+    const groups = new Set(FX_PRESETS.map((p) => p.group));
+    for (const g of ['Guitar', 'Bass', 'Vocal', 'Acoustic', 'Keyboard FX']) expect(groups.has(g), g).toBe(true);
+    expect(FX_PRESETS.filter((p) => p.group === 'Guitar').length).toBe(61);
+    expect(new Set(FX_PRESETS.filter((p) => p.group === 'Guitar').map((p) => p.genre)).size).toBe(18);
+    expect(new Set(FX_PRESETS.map((p) => p.name)).size).toBe(FX_PRESETS.length);
+  });
+  it('maps helper args to the right modules', () => {
+    const t = fxPreset('Glass Clean')!.fx;
+    expect([t.amp_on, t.amp_model, t.cab_type, t.reverb_type, t.comp_makeup]).toEqual([true, 'Clean', '2x12', 'plate', 2]);
+    expect(fxPreset('Dub Echo')!.fx).toMatchObject({ delay_type: 'tape', delay_sync: 'free', delay_ms: 560 });
+  });
+  it('has a default tone for every track kind', () => {
+    for (const k of ['voice', 'guitar', 'bass', 'synth', 'audio']) expect(fxPreset(DEFAULT_FX[k]), k).toBeTruthy();
+  });
+  it('export tail covers long delays', () => {
+    expect(fxTail(fxPreset('Dub Echo')!.fx, 100)).toBeGreaterThan(5);
+  });
+});
+
+describe('tuner', () => {
+  it('names notes and cents like the Android tuner', () => {
+    expect(noteFor(440)).toEqual({ name: 'A', octave: 4, cents: 0 });
+    const e = noteFor(82.41);
+    expect([e.name, e.octave, Math.round(e.cents)]).toEqual(['E', 2, 0]);
+    expect(Math.round(noteFor(445).cents)).toBe(20);
+  });
+  it('detects the pitch of a plucked string and ignores silence', () => {
+    const rate = 48000, x = new Float32Array(4096);
+    for (let i = 0; i < x.length; i++) x[i] = 0.5 * Math.sin((2 * Math.PI * 110 * i) / rate) + 0.2 * Math.sin((2 * Math.PI * 220 * i) / rate);
+    expect(detectPitch(x, rate)).toBeCloseTo(110, 0);
+    expect(detectPitch(new Float32Array(4096), rate)).toBe(0);
   });
 });

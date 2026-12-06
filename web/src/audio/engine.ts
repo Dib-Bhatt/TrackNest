@@ -59,13 +59,20 @@ function buildMaster(ctx: BaseAudioContext): GainNode {
   return master;
 }
 
+/** Edge fades: 3 ms always (no clicks), or min(250 ms, length/4) when the clip's fade is switched on. */
+export const fadeLen = (len: number, on?: boolean) => Math.min(on ? 0.25 : 0.003, len / 4);
+
 function scheduleAudio(ctx: BaseAudioContext, c: AudioClip, buf: AudioBuffer, dest: AudioNode, origin: number, from: number) {
   const end = c.start + c.length;
   if (end <= from) return null;
   const skip = Math.max(0, from - c.start);
   const src = ctx.createBufferSource();
   src.buffer = buf;
-  src.connect(dest);
+  const g = ctx.createGain();
+  const t0 = origin + c.start, t1 = origin + end, fi = fadeLen(c.length, c.fadeIn), fo = fadeLen(c.length, c.fadeOut);
+  if (skip < fi) { g.gain.setValueAtTime(0, t0); g.gain.linearRampToValueAtTime(1, t0 + fi); }
+  g.gain.setValueAtTime(1, Math.max(t0 + fi, t1 - fo)); g.gain.linearRampToValueAtTime(0, t1);
+  src.connect(g).connect(dest);
   src.start(origin + c.start + skip, c.offset + skip, c.length - skip);
   return src;
 }
@@ -140,7 +147,8 @@ export class Engine {
     if (!ctx) return;
     const anySolo = p.tracks.some((t) => t.solo);
     const ids = new Set(p.tracks.map((t) => t.id));
-    for (const [id, s] of this.strips) if (!ids.has(id)) { s.chain.dispose(); s.pan.output.disconnect(); this.strips.delete(id); this.synths.delete(id); }
+    for (const [id, s] of this.strips) if (!ids.has(id)) {
+      if (this.monitored === id) this.monitor(null); s.chain.dispose(); s.pan.output.disconnect(); this.strips.delete(id); this.synths.delete(id); }
     for (const t of p.tracks) {
       const gain = audible(t, anySolo) ? t.volume : 0;
       let s = this.strips.get(t.id);
@@ -193,7 +201,7 @@ export class Engine {
       }
       if (this.metronome) {
         const beat = 60 / p.bpm;
-        for (let b = Math.ceil(lo / beat - 1e-9); b * beat < horizon; b++) this.click(this.origin + b * beat, b % 4 === 0);
+        for (let b = Math.ceil(lo / beat - 1e-9); b * beat < horizon; b++) this.click(this.origin + b * beat, b % (p.beatsPerBar || 4) === 0, p.clickVolume ?? 0.6);
       }
       this.scheduledTo = horizon;
       const now = ctx.currentTime;
@@ -212,13 +220,13 @@ export class Engine {
     this.playing = false;
   }
 
-  private click(when: number, accent: boolean) {
+  private click(when: number, accent: boolean, vol: number) {
     const ctx = this.ctx!;
-    if (when < ctx.currentTime) return;
+    if (when < ctx.currentTime || vol <= 0) return;
     const o = ctx.createOscillator(); o.frequency.value = accent ? 1760 : 1180;
     const g = ctx.createGain();
     g.gain.setValueAtTime(0.0001, when);
-    g.gain.exponentialRampToValueAtTime(accent ? 0.5 : 0.3, when + 0.002);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, (accent ? 0.8 : 0.5) * vol), when + 0.002);
     g.gain.exponentialRampToValueAtTime(0.0001, when + 0.05);
     o.connect(g).connect(ctx.destination); // metronome is never part of the mix
     o.start(when); o.stop(when + 0.06);
@@ -237,6 +245,84 @@ export class Engine {
     const k = `${trackId}:${midi}`;
     this.live.get(k)?.release(this.ctx!.currentTime);
     this.live.delete(k);
+  }
+
+  // ---- live input: mic -> input gain -> (noise reduction) -> recorder, meter, tuner, and optionally a track's FX ----
+  private mic: { stream: MediaStream; src: MediaStreamAudioSourceNode; gain: GainNode; tap: GainNode; nr: AudioNode[]; dest: MediaStreamAudioDestinationNode; analyser: AnalyserNode } | null = null;
+  private monitored: string | null = null;
+
+  /** Opens the microphone (asks permission once). Returns the processed stream to record from. */
+  async openMic(gainDb: number, noiseReduction: boolean): Promise<MediaStream> {
+    const ctx = await this.init();
+    if (!this.mic) {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      const src = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain(), tap = ctx.createGain();
+      const dest = ctx.createMediaStreamDestination();
+      const analyser = ctx.createAnalyser(); analyser.fftSize = 4096;
+      tap.connect(dest); tap.connect(analyser);
+      src.connect(gain);
+      this.mic = { stream, src, gain, tap, nr: [], dest, analyser };
+    }
+    this.setInput(gainDb, noiseReduction);
+    return this.mic.dest.stream;
+  }
+
+  /** Input gain (0..36 dB, applied before recording) and noise reduction (80 Hz low cut + gentle gate). */
+  setInput(gainDb: number, noiseReduction: boolean) {
+    const m = this.mic, ctx = this.ctx;
+    if (!m || !ctx) return;
+    m.gain.gain.value = 10 ** (gainDb / 20);
+    if ((m.nr.length > 0) === noiseReduction) return;
+    m.gain.disconnect(); m.nr.forEach((x) => x.disconnect()); m.nr = [];
+    if (noiseReduction) {
+      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 80;
+      const gate = new AudioWorkletNode(ctx, 'tn-gate', { outputChannelCount: [2], parameterData: { thresh: -55 } });
+      m.gain.connect(hp).connect(gate).connect(m.tap);
+      m.nr = [hp, gate];
+    } else m.gain.connect(m.tap);
+  }
+
+  /** Sends the live input through a track's FX so you hear the amp/effects while playing (null = off). */
+  monitor(trackId: string | null) {
+    const m = this.mic;
+    if (this.monitored && m) { try { m.tap.disconnect(this.strips.get(this.monitored)!.input); } catch { /* strip gone */ } }
+    this.monitored = null;
+    const s = trackId ? this.strips.get(trackId) : undefined;
+    if (m && s) { m.tap.connect(s.input); this.monitored = trackId; }
+  }
+
+  closeMic() {
+    this.monitor(null);
+    if (!this.mic) return;
+    this.mic.stream.getTracks().forEach((t) => t.stop());
+    this.mic.src.disconnect(); this.mic.tap.disconnect();
+    this.mic = null;
+  }
+
+  get micOpen() { return !!this.mic; }
+
+  /** Peak of the input over the analyser window (0..1), for the level meter. */
+  inputPeak(): number {
+    const a = this.mic?.analyser;
+    if (!a) return 0;
+    const d = new Float32Array(a.fftSize); a.getFloatTimeDomainData(d);
+    let m = 0; for (const v of d) m = Math.max(m, Math.abs(v));
+    return m;
+  }
+
+  /** Raw input samples for the tuner. */
+  inputSamples(): { data: Float32Array; rate: number } | null {
+    const a = this.mic?.analyser;
+    if (!a || !this.ctx) return null;
+    const d = new Float32Array(a.fftSize); a.getFloatTimeDomainData(d);
+    return { data: d, rate: this.ctx.sampleRate };
+  }
+
+  /** Output + input latency the browser reports, in ms (for the latency fix). */
+  reportedLatencyMs(): number {
+    const c = this.ctx;
+    return c ? Math.round(((c.baseLatency || 0) + (c.outputLatency || 0)) * 2000) : 0; // round trip ~ twice one-way
   }
 
   async decode(blob: Blob): Promise<AudioBuffer> {

@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import { newProject, newTrack, projectEnd, type Project } from '../model';
-import { deleteProject, listProjects, saveProject } from '../storage';
+import { useEffect, useRef, useState } from 'react';
+import { newProject, projectEnd, type Project } from '../model';
+import { backupAll, deleteProject, download, listProjects, restoreAll, saveProject } from '../storage';
 import { Studio } from './Studio';
 
 interface InstallEvent extends Event { prompt(): Promise<void> }
@@ -9,6 +9,8 @@ export function App() {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [open, setOpen] = useState<Project | null>(null);
   const [install, setInstall] = useState<InstallEvent | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const restoreIn = useRef<HTMLInputElement>(null);
 
   const refresh = () => listProjects().then((l) => setProjects(l.sort((a, b) => b.updatedAt - a.updatedAt)));
   useEffect(() => { refresh(); }, []);
@@ -24,7 +26,6 @@ export function App() {
     const name = window.prompt('Project name', 'Untitled')?.trim();
     if (!name) return;
     const p = newProject(name.slice(0, 60));
-    p.tracks.push({ ...newTrack('synth', 0), synthName: 'Init' });
     await saveProject(p);
     setOpen(p);
   };
@@ -35,12 +36,27 @@ export function App() {
         <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="" width={52} height={52} />
         <div>
           <h1>TrackNest Web</h1>
-          <p className="dim">Record, play synths, add FX and export a mix, all inside your browser.</p>
+          <p className="dim">Record voice, guitar, bass and synths, add amps and FX, mix and export, all inside your browser.</p>
         </div>
         <div className="grow" />
         {install && <button className="btn ghost" onClick={() => install.prompt()}>Install app</button>}
+        <button className="btn ghost" disabled={!projects?.length} onClick={async () => {
+          setNote('Packing projects and recordings…');
+          try { download(await backupAll(), `TrackNest-backup-${new Date().toISOString().slice(0, 10)}.json`); setNote('Backup saved to your Downloads folder.'); }
+          catch { setNote('Backup failed. Try again.'); }
+        }}>Back up projects</button>
+        <button className="btn ghost" onClick={() => restoreIn.current?.click()}>Restore projects</button>
+        <input ref={restoreIn} type="file" accept="application/json,.json" hidden onChange={async (e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (!f) return;
+          setNote('Restoring…');
+          try { setNote(`Restored ${await restoreAll(await f.text())} project(s).`); refresh(); }
+          catch (err) { setNote(err instanceof Error ? err.message : 'That file could not be read.'); }
+        }} />
         <button className="btn" onClick={create}>+ New project</button>
       </header>
+      {note && <p className="note" role="status">{note}</p>}
       {projects === null ? <p className="dim pad">Loading…</p> : projects.length === 0 ? (
         <div className="empty">
           <p>No projects yet.</p>
